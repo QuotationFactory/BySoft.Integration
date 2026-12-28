@@ -9,7 +9,7 @@ public class CheckPartResponse
     public string? CuttingState { get; set; }
     public string? BendingState { get; set; }
 
-    public CheckPartDetails[] GeometryDetails { get; set; } = [];
-    public CheckPartDetails[] CuttingDetails { get; set; } = [];
-    public CheckPartDetails[] BendingDetails { get; set; } = [];
+    public CheckPartDetails[]? GeometryDetails { get; set; } = [];
+    public CheckPartDetails[]? CuttingDetails { get; set; } = [];
+    public CheckPartDetails[]? BendingDetails { get; set; } = [];
 }

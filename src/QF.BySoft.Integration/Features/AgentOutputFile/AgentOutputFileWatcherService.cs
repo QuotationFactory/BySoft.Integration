@@ -1,5 +1,7 @@
 ﻿using System;
+using System.Collections.Concurrent;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.DependencyInjection;
@@ -18,15 +20,26 @@ public class AgentOutputFileWatcherService : FileWatcherService
 {
     private readonly ILogger<AgentOutputFileWatcherService> _logger;
     private readonly IServiceScopeFactory _serviceScopeFactory;
+    private readonly AgentReplyOutbox _outbox;
     private readonly SemaphoreSlim _semaphore = new(1, 1);
+
+    // The host waits 30 seconds. A started check gets most of that time, then it is cancelled and done again after the start
+    private static readonly TimeSpan s_stopGrace = TimeSpan.FromSeconds(20);
+    private readonly ConcurrentDictionary<Task, byte> _running = new();
+    private readonly ConcurrentDictionary<string, bool> _files = new();
+    private readonly CancellationTokenSource _stopping = new();
+    private readonly CancellationTokenSource _aborting = new();
+    private Task _delivery = Task.CompletedTask;
 
     public AgentOutputFileWatcherService(
         IServiceScopeFactory serviceScopeFactory,
         IOptions<BySoftIntegrationSettings> options,
+        AgentReplyOutbox outbox,
         ILogger<AgentOutputFileWatcherService> logger)
     {
         _serviceScopeFactory = serviceScopeFactory;
         _logger = logger;
+        _outbox = outbox;
 
         // add file watcher to the agent output directory
         var bySoftIntegrationSettings = options.Value;
@@ -40,30 +53,81 @@ public class AgentOutputFileWatcherService : FileWatcherService
         _logger.LogInformation("File watch added on: '{Directory}' with filter: *.json", directory);
     }
 
-#pragma warning disable VSTHRD100
-    protected override async void OnAllChanges(object sender, FileSystemEventArgs e)
-#pragma warning restore VSTHRD100
+    public override async Task StartAsync(CancellationToken cancellationToken)
+    {
+        _outbox.RemoveIncompleteFiles();
+        _delivery = DeliverUntilStoppedAsync();
+        await base.StartAsync(cancellationToken);
+    }
+
+    public override async Task StopAsync(CancellationToken cancellationToken)
+    {
+        await base.StopAsync(cancellationToken);
+        await _stopping.CancelAsync();
+        _aborting.CancelAfter(s_stopGrace);
+        await using (cancellationToken.Register(_aborting.Cancel))
+        {
+            await Task.WhenAll(_running.Keys.Append(_delivery));
+        }
+    }
+
+    protected override void OnAllChanges(object sender, FileSystemEventArgs e)
+    {
+        if (e.ChangeType == WatcherChangeTypes.Created)
+        {
+            Track(HandleFileAsync(e.FullPath));
+        }
+    }
+
+    protected override void OnExistingFile(object sender, FileSystemEventArgs e)
+    {
+        Track(HandleFileAsync(e.FullPath));
+    }
+
+    private void Track(Task task)
+    {
+        _running.TryAdd(task, 0);
+        _ = task.ContinueWith(x => _running.TryRemove(x, out _), TaskScheduler.Default);
+    }
+
+    private async Task HandleFileAsync(string filePath)
+    {
+        // Reported again while it is handled: looked at once more afterwards, because it can be a new request with the same name
+        if (_files.AddOrUpdate(filePath, false, (_, _) => true))
+        {
+            return;
+        }
+
+        do
+        {
+            _files[filePath] = false;
+            await HandleFileOnceAsync(filePath);
+        } while (!_files.TryRemove(new(filePath, false)));
+    }
+
+    private async Task HandleFileOnceAsync(string filePath)
     {
         try
         {
-            await _semaphore.WaitAsync();
-            switch (e.ChangeType)
-            {
-                case WatcherChangeTypes.Created:
-                    await HandleCreatedFileAsync(e.FullPath, CancellationToken.None);
-                    break;
-                case WatcherChangeTypes.Deleted:
-                case WatcherChangeTypes.Changed:
-                case WatcherChangeTypes.Renamed:
-                case WatcherChangeTypes.All:
-                    break;
-                default:
-                    throw new ArgumentOutOfRangeException();
-            }
+            await _semaphore.WaitAsync(_stopping.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            // Not started: the file stays in Output for the next start
+            return;
+        }
+
+        try
+        {
+            await HandleCreatedFileAsync(filePath, _aborting.Token);
+        }
+        catch (OperationCanceledException) when (_aborting.IsCancellationRequested)
+        {
+            _logger.LogWarning("Stopped before the answer, done again after the start: {FilePath}", filePath);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error while processing {Event} for file {FilePath}", e.ChangeType, e.FullPath);
+            _logger.LogError(ex, "Error while processing file {FilePath}", filePath);
         }
         finally
         {
@@ -71,34 +135,20 @@ public class AgentOutputFileWatcherService : FileWatcherService
         }
     }
 
-#pragma warning disable VSTHRD100
-    protected override async void OnExistingFile(object sender, FileSystemEventArgs e)
-#pragma warning restore VSTHRD100
+    private async Task DeliverUntilStoppedAsync()
     {
-        try
+        while (!_stopping.IsCancellationRequested)
         {
-            await _semaphore.WaitAsync();
-            switch (e.ChangeType)
+            try
             {
-                case WatcherChangeTypes.Created:
-                case WatcherChangeTypes.Deleted:
-                case WatcherChangeTypes.Changed:
-                case WatcherChangeTypes.Renamed:
-                    break;
-                case WatcherChangeTypes.All:
-                    await HandleCreatedFileAsync(e.FullPath, CancellationToken.None);
-                    break;
-                default:
-                    throw new ArgumentOutOfRangeException();
+                _outbox.Deliver();
             }
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error while processing {Event} for file {FilePath}", e.ChangeType, e.FullPath);
-        }
-        finally
-        {
-            _semaphore.Release();
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Replies could not be delivered, trying again");
+            }
+
+            await Task.Delay(TimeSpan.FromSeconds(1), _stopping.Token).ContinueWith(_ => { }, TaskScheduler.Default);
         }
     }
 

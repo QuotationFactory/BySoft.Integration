@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.ComponentModel.DataAnnotations;
 
 namespace QF.BySoft.Entities;
 
@@ -29,6 +30,17 @@ public class BySoftIntegrationSettings
     ///     Root path of the BySoft CAM API. Default: api/v1
     /// </summary>
     public required string BySoftApiRootPath { get; set; }
+
+    /// <summary>
+    ///     Seconds that one BySoft call may take: calculating a part with many bends is slow
+    /// </summary>
+    [Range(1, 86400)]
+    public int BySoftApiTimeoutSeconds { get; set; } = 300;
+
+    /// <summary>
+    ///     Language of the messages in Quotation Factory: En or Nl
+    /// </summary>
+    public MessageLanguage MessageLanguage { get; set; } = MessageLanguage.En;
 
     /// <summary>
     ///     If set to true, the imported part will not get deleted from BySoft

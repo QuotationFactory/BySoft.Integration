@@ -9,15 +9,7 @@ public static class SettingsExtension
     {
         var totalPath = Path.Combine(rootDirectoryPath, subDir);
 
-        if (Directory.Exists(totalPath))
-        {
-            return totalPath;
-        }
-
-        if (!Directory.Exists(totalPath))
-        {
-            Directory.CreateDirectory(totalPath);
-        }
+        Directory.CreateDirectory(totalPath);
 
         return totalPath;
     }
@@ -115,21 +107,9 @@ public static class SettingsExtension
         return filePath.CopyFileToDirectory(settings.GetErrorDirectory(integrationName));
     }
 
-    public static string MoveFileToAgentInput(this BySoftIntegrationSettings settings, string integrationName, string filePath)
+    public static string GetStagingDirectory(this BySoftIntegrationSettings settings, string integrationName)
     {
-        if (!File.Exists(filePath))
-        {
-            throw new FileNotFoundException("File not found", filePath);
-        }
-
-        var subDirectoryPath = settings.GetInputDirectory(integrationName);
-
-        var destFileName = Path.Combine(subDirectoryPath, Path.GetFileName(filePath));
-
-        File.Copy(filePath, destFileName, overwrite:true);
-        File.Delete(filePath);
-
-        return destFileName;
+        return GetOrCreateDirectory(settings.GetIntegrationRootDirectory(integrationName), ".staging");
     }
 
     public static string MoveFileToDirectory(this string filePath, string directoryPath)
@@ -158,15 +138,16 @@ public static class SettingsExtension
         }
 
         var result = destinationFilePath;
+        var number = 1;
 
         while (File.Exists(result))
         {
             result = Path.Combine(Path.GetDirectoryName(destinationFilePath)!,
-                $"{Path.GetFileNameWithoutExtension(destinationFilePath)} (1){Path.GetExtension(destinationFilePath)}");
+                $"{Path.GetFileNameWithoutExtension(destinationFilePath)} ({number++}){Path.GetExtension(destinationFilePath)}");
         }
 
-        File.Copy(filePath, result, overwrite:true);
-        File.Delete(filePath);
+        // Archive and source share a volume: the file is never in both
+        File.Move(filePath, result);
 
         return result;
     }
@@ -198,11 +179,12 @@ public static class SettingsExtension
         }
 
         var result = destinationFilePath;
+        var number = 1;
 
         while (File.Exists(result))
         {
             result = Path.Combine(Path.GetDirectoryName(destinationFilePath)!,
-                $"{Path.GetFileNameWithoutExtension(destinationFilePath)} (1){Path.GetExtension(destinationFilePath)}");
+                $"{Path.GetFileNameWithoutExtension(destinationFilePath)} ({number++}){Path.GetExtension(destinationFilePath)}");
         }
 
         File.Copy(filePath, result);

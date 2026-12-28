@@ -1,8 +1,8 @@
 using System;
-using System.Collections.Generic;
 using System.IO;
-using System.Net;
-using System.Net.Http;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using MetalHeaven.Agent.Shared.External.Interfaces;
 using MetalHeaven.Agent.Shared.External.Messages;
@@ -11,7 +11,7 @@ using Microsoft.Extensions.Options;
 using Newtonsoft.Json;
 using QF.BySoft.Entities;
 using QF.BySoft.Integration.Features.AgentOutputFile;
-using QF.BySoft.Manufacturability.Interfaces;
+using QF.BySoft.Manufacturability;
 using QF.Integration.Common.Serialization;
 using Versioned.ExternalDataContracts;
 using Constants = QF.BySoft.Entities.Constants;
@@ -19,185 +19,99 @@ using Constants = QF.BySoft.Entities.Constants;
 namespace QF.BySoft.Integration.Features.BySoftIntegration;
 
 /// <summary>
-///     BySoft import is used to export information received from Quotation Factory to BySoft.
-///     We import the geometry file into BySoft. When the geometry is in BySoft the operator can use BySoft CAM to
-///     tool the part and create a manufacturing process.
-///     The manufacturability check is done in BySoft CAM.
-///     The result is exported back to Quotation Factory.
+///     The exchange by files: reads a request of the agent from Output and leaves the answer for Input
 /// </summary>
-/// <remarks>
-///     The code in this function is the code that is executed by the agent.
-/// </remarks>
-public class BySoftIntegration : IBySoftIntegration
+public class BySoftIntegration(
+    ILogger<BySoftIntegration> logger,
+    ManufacturabilityRequestProcessor processor,
+    IAgentMessageSerializationHelper agentMessageSerializationHelper,
+    IOptions<BySoftIntegrationSettings> bySoftIntegrationSettings,
+    AgentReplyOutbox outbox) : IBySoftIntegration
 {
-    private readonly IAgentMessageSerializationHelper _agentMessageSerializationHelper;
-    private readonly HttpClient _httpClient;
-    private readonly BySoftIntegrationSettings _bySoftIntegrationSettings;
-    private readonly IBySoftManufacturabilityCheck _bySoftApi;
-    private readonly ILogger<BySoftIntegration> _logger;
+    // Ten seconds for a file that the agent still writes
+    private const int ReadAttempts = 40;
+    private static readonly TimeSpan s_readDelay = TimeSpan.FromMilliseconds(250);
+    private static readonly TimeSpan s_duplicateDelay = TimeSpan.FromSeconds(1);
 
-    public BySoftIntegration(
-        ILogger<BySoftIntegration> logger,
-        IBySoftManufacturabilityCheck bySoftApi,
-        IAgentMessageSerializationHelper agentMessageSerializationHelper,
-        IOptions<BySoftIntegrationSettings> bySoftIntegrationSettings,
-        HttpClient httpClient)
+    public async Task HandleManufacturabilityCheckRequestAsync(string jsonFilePath, CancellationToken cancellationToken)
     {
-        _logger = logger;
-        _bySoftApi = bySoftApi;
-        _agentMessageSerializationHelper = agentMessageSerializationHelper;
-        _httpClient = httpClient;
-        _bySoftIntegrationSettings = bySoftIntegrationSettings.Value;
+        // A request that was answered may still wait for its archive
+        while (File.Exists(jsonFilePath) && !outbox.IsAnswered(jsonFilePath))
+        {
+            if (await TryAnswerAsync(jsonFilePath, cancellationToken))
+            {
+                return;
+            }
+
+            // An earlier request for the same part is being checked: this one comes after it
+            await Task.Delay(s_duplicateDelay, cancellationToken);
+        }
+
+        logger.LogInformation("File is already processed: {JsonFilePath}", jsonFilePath);
     }
 
-    public async Task HandleManufacturabilityCheckRequestAsync(string jsonFilePath)
+    private async Task<bool> TryAnswerAsync(string jsonFilePath, CancellationToken cancellationToken)
     {
-        RequestManufacturabilityCheckOfPartTypeMessage? request = null;
-        try
+        if (await ReadRequestAsync(jsonFilePath, cancellationToken) is not var (request, requestId))
         {
-            if (jsonFilePath == null)
-            {
-                throw new ArgumentNullException(nameof(jsonFilePath));
-            }
-
-            // check if json file exists, handle the request
-            if (!File.Exists(jsonFilePath))
-            {
-                throw new ApplicationException($"File (json) not found. Import failed. Expected file: {jsonFilePath}.");
-            }
-
-            // define json serializer settings
-            var settings = new JsonSerializerSettings();
-            settings.SetJsonSettings();
-            settings.AddJsonConverters();
-            settings.SerializationBinder = new CrossPlatformTypeBinder();
-
-            // read all text from file that is created
-            var json = await File.ReadAllTextAsync(jsonFilePath);
-
-            // convert json to project object
-            request = JsonConvert.DeserializeObject<RequestManufacturabilityCheckOfPartTypeMessage>(json, settings);
-            if (request == null)
-            {
-                throw new ApplicationException("Deserializing request failed");
-            }
-
-            var geometryDownloadDirectory = _bySoftIntegrationSettings.GetStepDownloadDirectory(Constants.IntegrationName);
-            var geometryFilePathName = Path.Combine(geometryDownloadDirectory, Path.GetRandomFileName());
-
-            // Download the Geometry file from the provided URI
-            await DownloadFileAsync(request.StepFileUrl.AbsoluteUri, geometryFilePathName);
-            _logger.LogInformation("Downloaded step file: {StepFilePathName}", geometryFilePathName);
-
-            // Call BySoft API to do manufacturability check
-            var result = await _bySoftApi.ManufacturabilityCheckAsync(request, geometryFilePathName);
-
-            var responseJson = _agentMessageSerializationHelper.ToJson(result);
-
-            var fileName = $"{result.PartTypeId.ToString()}.json";
-            // get temp file path
-            var tempFile = Path.Combine(Path.GetTempPath(), fileName);
-            // We save the json first to the temp directory and then copy it to the Agent Input direcotry.
-            // Saving directly into the agent triggers somethings the filewatcher before all is completely saved.
-            // And thus loosing the response.
-            await File.WriteAllTextAsync(tempFile, responseJson);
-
-            // Move the result file in the Agent/Integration/Input folder
-            _bySoftIntegrationSettings.MoveFileToAgentInput(Constants.IntegrationName, tempFile);
-
-            _logger.LogInformation("Response send. Response file: {ResponseFileName}", fileName);
-            _bySoftIntegrationSettings.MoveFileToProcessed(Constants.IntegrationName, jsonFilePath);
-#if DEBUG
-            // Save in InputSend folder, for debugging
-            var agentInputHistoryFolder = _bySoftIntegrationSettings.GetInputSendDirectory(Constants.IntegrationName);
-            var responseFileHistory = Path.Combine(agentInputHistoryFolder, fileName);
-            await File.WriteAllTextAsync(responseFileHistory, responseJson);
-#endif
-
-            _logger.LogInformation("Finished processing file: {JsonFilePath}", jsonFilePath);
+            outbox.Save(jsonFilePath, false, null, null);
+            outbox.Deliver();
+            return true;
         }
-        catch (Exception ex)
+
+        // Asked for inside the check, so that a folder that cannot be used gives an answer too
+        var outcome = await processor.ProcessAsync(request, requestId,
+            () => bySoftIntegrationSettings.Value.GetStepDownloadDirectory(Constants.IntegrationName), LogFeedbackAsync, cancellationToken);
+        if (outcome.Response == null)
         {
-            _logger.LogError(ex, "Error processing file: {JsonFilePath}", jsonFilePath);
-            // Do not move the file, but copy, see remark above
-            if (jsonFilePath != null)
-            {
-                _bySoftIntegrationSettings.MoveFileToError(Constants.IntegrationName, jsonFilePath);
-                ReportException(ex, request);
-            }
+            return false;
         }
+
+        // The answer is final from here: a failing delivery or archive is tried again and never changes it
+        outbox.Save(jsonFilePath, outcome.Status == ManufacturabilityStatus.Completed, request.PartType.Id, agentMessageSerializationHelper.ToJson(outcome.Response));
+        outbox.Deliver();
+        return true;
     }
 
-    private async Task DownloadFileAsync(string uri, string outputPath)
+    /// <summary>
+    ///     The agent reads one answer per request, so the steps in between only go to the log
+    /// </summary>
+    private Task LogFeedbackAsync(EventLog feedback, CancellationToken cancellationToken)
     {
-        if (!Uri.TryCreate(uri, UriKind.Absolute, out _))
-        {
-            throw new InvalidOperationException("URI is invalid.");
-        }
-
-        try
-        {
-            var fileBytes = await _httpClient.GetByteArrayAsync(uri);
-            await File.WriteAllBytesAsync(outputPath, fileBytes);
-        }
-        catch (HttpRequestException e)
-        {
-            if (e.StatusCode == HttpStatusCode.Forbidden)
-            {
-                _logger.LogError("Not authorized to download step file with URI: '{uri}'. " +
-                                 "Continuing in development for testing purposes...", uri);
-                throw new InvalidOperationException("Cannot continue without input file.", e);
-            }
-        }
+        logger.LogInformation("Part {PartTypeId}: {Feedback}", feedback.PartTypeId, feedback.Message);
+        return Task.CompletedTask;
     }
 
-    private void ReportException(Exception ex, RequestManufacturabilityCheckOfPartTypeMessage? request)
+    /// <summary>
+    ///     Reads the request, and tries again while the agent still writes it. Null when it stays unreadable
+    /// </summary>
+    private async Task<(RequestManufacturabilityCheckOfPartTypeMessage Request, string RequestId)?> ReadRequestAsync(string jsonFilePath, CancellationToken cancellationToken)
     {
-        if (request == null)
-        {
-            return;
-        }
+        var settings = new JsonSerializerSettings();
+        settings.SetJsonSettings();
+        settings.AddJsonConverters();
+        settings.SerializationBinder = new CrossPlatformTypeBinder();
 
-        var response = new RequestManufacturabilityCheckOfPartTypeMessageResponse
+        for (var attempt = 1;; attempt++)
         {
-            ProjectId = request.ProjectId,
-            PartTypeId = request.PartType.Id,
-            IsManufacturable = false
-        };
-
-        // Check if the exception is a HttpRequestException with an inner SocketException with ConnectionRefused,
-        // which indicates that the BySoft API is either not reachable or not running.
-        if (ex is HttpRequestException { InnerException: System.Net.Sockets.SocketException { SocketErrorCode: System.Net.Sockets.SocketError.ConnectionRefused } })
-        {
-            response.EventLogs =
-            [
-                new EventLog
+            try
+            {
+                var json = await File.ReadAllTextAsync(jsonFilePath, cancellationToken);
+                var request = JsonConvert.DeserializeObject<RequestManufacturabilityCheckOfPartTypeMessage>(json, settings)
+                              ?? throw new JsonSerializationException("The file is empty.");
+                return (request, Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(json)))[..32]);
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                if (attempt == ReadAttempts)
                 {
-                    DateTime = DateTime.UtcNow,
-                    Message = "Unable to connect to the BySoft API. Verify that the BySoft CAM API application is running.",
-                    Level = EventLogLevel.Error,
-                    ProjectId = request.ProjectId,
-                    PartTypeId = request.PartType.Id
+                    // Not the message of the reader: it can quote the signed address in the request
+                    logger.LogError("The request cannot be read ({Reason}): {JsonFilePath}", exception.GetType().Name, jsonFilePath);
+                    return null;
                 }
-            ];
+            }
+
+            await Task.Delay(s_readDelay, cancellationToken);
         }
-        else
-        {
-            response.EventLogs =
-            [
-                new EventLog
-                {
-                    DateTime = DateTime.UtcNow,
-                    Message = $"Error. {ex.Message} {ex.InnerException}",
-                    Level = EventLogLevel.Error,
-                    ProjectId = request.ProjectId,
-                    PartTypeId = request.PartType.Id
-                }
-            ];
-        }
-        var agentUploadFolder = _bySoftIntegrationSettings.GetOrCreateAgentInputDirectory(Constants.IntegrationName, true);
-        var fileName = $"{response.PartTypeId.ToString()}.json";
-        var responseFile = Path.Combine(agentUploadFolder, fileName);
-        File.WriteAllText(responseFile, JsonConvert.SerializeObject(response));
     }
 }

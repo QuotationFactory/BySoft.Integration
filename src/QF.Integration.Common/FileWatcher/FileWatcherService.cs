@@ -16,7 +16,7 @@ public abstract class FileWatcherService : IHostedService
         return Task.CompletedTask;
     }
 
-    public Task StopAsync(CancellationToken cancellationToken)
+    public virtual Task StopAsync(CancellationToken cancellationToken)
     {
         foreach (var fileSystemWatcher in _fileWatchers)
         {
