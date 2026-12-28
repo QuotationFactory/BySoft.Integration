@@ -22,13 +22,10 @@ public class AgentOutputFileCreatedHandler
     {
         _logger.LogInformation("File created: {FilePath}", notification.FilePath);
 
-        // default file creation timeout
-        await Task.Delay(1500, cancellationToken);
-
         // define file paths
         var jsonFilePath = notification.FilePath;
 
         _logger.LogInformation("Start processing file: {JsonFilePath}", jsonFilePath);
-        await _bySoftIntegration.HandleManufacturabilityCheckRequestAsync(jsonFilePath);
+        await _bySoftIntegration.HandleManufacturabilityCheckRequestAsync(jsonFilePath, cancellationToken);
     }
 }

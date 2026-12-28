@@ -2259,5 +2259,5 @@
         "isExportedToErp": false,
         "exportedToErpStatus": 0
     },
-    "stepFileUrl": "https://rh24stgdatabaseuat.blob.core.windows.net/metalheaven/d68bf7d7-128b-43cd-b0d8-1589d34eb35f/6703290c-5684-4e3e-80e4-8b33af25c25b.step?sv=2020-08-04&se=2021-09-23T15%3A57%3A02Z&sr=b&sp=r&sig=M85tiNmoK36IU0c0SYPO%2BRIfZiLbFUWwNpk1PMPIY6A%3D"
+    "stepFileUrl": "https://example.invalid/part.step"
 }

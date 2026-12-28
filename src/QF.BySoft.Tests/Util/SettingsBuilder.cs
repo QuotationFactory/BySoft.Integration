@@ -13,9 +13,11 @@ public static class SettingsBuilder
             BySoftApiServer = "http://localhost",
             BySoftApiPort = "12345",
             BySoftApiRootPath = "api/v1",
-            SavePartInBySoft = false,
+            SavePartInBySoft = true,
             SavePartWithCombinedFileName = false,
-            RootDirectory = string.Empty
+            RootDirectory = string.Empty,
+            DefaultApiSubDirectory = "manufacturability-check",
+            DefaultGeometryFileNameFormat = "{PartNameWithExtension}"
         };
         return bySoftIntegrationSettings;
     }

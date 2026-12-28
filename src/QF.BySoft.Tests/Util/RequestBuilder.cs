@@ -17,9 +17,16 @@ public static class RequestBuilder
         var request = new RequestManufacturabilityCheckOfPartTypeMessage
         {
             ProjectId = projectId,
+            BuyingPartyName = "Synthetic buyer",
             PartType = new PartTypeV1
             {
                 Id = partId,
+                Name = "step",
+                OriginalFileName = "step.step",
+                Activities = [
+                    new() { WorkingStepType = WorkingStepTypeV1.SheetCutting, Resource = new() { ResourceId = machineId } },
+                    new() { WorkingStepType = WorkingStepTypeV1.SheetBending, Resource = new() { ResourceId = machineId } }
+                ],
                 Estimations = new List<EstimationsV1>
                 {
                     new()

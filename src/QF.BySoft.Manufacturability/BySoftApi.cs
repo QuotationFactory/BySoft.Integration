@@ -1,12 +1,13 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading;
 using System.Threading.Tasks;
-using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using QF.BySoft.Entities;
 using QF.BySoft.Manufacturability.Helpers;
@@ -15,235 +16,160 @@ using QF.BySoft.Manufacturability.Models;
 
 namespace QF.BySoft.Manufacturability;
 
-public class BySoftApi : IBySoftApi
+/// <summary>
+///     The BySoft CAM API v1. Parameters go in the address, also beside a json body: the API reads them only there
+/// </summary>
+public class BySoftApi(HttpClient httpClient, IOptions<BySoftIntegrationSettings> bySoftIntegrationSettings) : IBySoftApi
 {
-    private readonly BySoftIntegrationSettings _bySoftIntegrationSettings;
-    private readonly HttpClient _httpClient;
-    private readonly ILogger<BySoftApi> _logger;
-
     private static readonly JsonSerializerOptions s_ignoreNullsJsonOptions = new()
     {
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
 
+    private readonly BySoftIntegrationSettings _settings = bySoftIntegrationSettings.Value;
 
-    public BySoftApi(
-        HttpClient httpClient,
-        ILogger<BySoftApi> logger,
-        IOptions<BySoftIntegrationSettings> bySoftIntegrationSettings)
+    public async Task<PartInfo> GetPartInfoAsync(string partUri, CancellationToken cancellationToken)
     {
-        _httpClient = httpClient;
-        _logger = logger;
-        _bySoftIntegrationSettings = bySoftIntegrationSettings.Value;
+        return await GetAsync<PartInfo>("Info", $"uri={partUri.UrlEncode()}", cancellationToken);
     }
 
-    public async Task<PartInfo?> GetPartInfoAsync(string partUri)
+    public async Task ImportPartAsync(string path, string subDirectory, CancellationToken cancellationToken)
     {
-        // We need to put the parameters in the URL, because we can't combine json content and query parameters in the content
-        var url = $"{GetApiBasePath()}/Parts/Info?uri={partUri.UrlEncode()}";
-        _logger.LogDebug("GetPartInfoAsync. Url: {Url}", url);
-        var response = await _httpClient.GetAsync(url);
-        // Throws an error in not successful
-        if (!response.IsSuccessStatusCode)
-        {
-            var responseContentFailed = await response.Content.ReadAsStringAsync();
-            throw new ApplicationException($"BySoft getPartInfo failed: {responseContentFailed}");
-        }
-        var responseContent = await response.Content.ReadFromJsonAsync<PartInfo>();
-        _logger.LogDebug("GetPartInfoAsync response: {@ResponseContent}", responseContent);
-        return responseContent ?? throw new ApplicationException("BySoft getPartInfo failed: response content is null");
+        await SendAsync(HttpMethod.Post, "ImportPart", $"path={path.UrlEncode()}&subdirectory={subDirectory.UrlEncode()}", null, cancellationToken);
     }
 
-    public async Task ImportPartAsync(string path, string subDirectory)
+    public async Task<string?> GetUriFromPartNameAsync(string partName, string subDirectory, bool includeSubfolders, CancellationToken cancellationToken)
     {
-        //Example: http://localhost:56111/api/v1/Parts/ImportPart?path=c%3A%5Ctemp%5Cproject-x.step&subdirectory=mh-test
-        var requestUri = $"{GetApiBasePath()}/Parts/ImportPart?path={path.UrlEncode()}&subdirectory={subDirectory.UrlEncode()}";
-        _logger.LogDebug("ImportPart. Uri: {RequestUri}", requestUri);
+        // Gives the parts with this name in all folders, such as "box://Parts/API/mh-test/project-x#98a5641f-efa2-44b1-a51f-11dbbdb440d8"
+        var boxUris = await GetAsync<List<string>>("GetPartUris", $"name={partName.EscapeUriString()}", cancellationToken);
 
-        var response = await _httpClient.PostAsync(requestUri, null);
+        // ImportPart stores its subdirectory under Parts/API. The box uri uses / where Path.Combine gives \.
+        var folder = $"box://Parts/API/{subDirectory.Replace('\\', '/')}".TrimEnd('/');
+        var matches = boxUris
+            .Where(boxUri => GetFolder(boxUri).Equals(folder, StringComparison.OrdinalIgnoreCase)
+                             || (includeSubfolders && GetFolder(boxUri).StartsWith($"{folder}/", StringComparison.OrdinalIgnoreCase)))
+            .ToList();
 
-        if (!response.IsSuccessStatusCode)
+        if (matches.Count > 1)
         {
-            var responseContent = await response.Content.ReadAsStringAsync();
-            throw new ApplicationException($"BySoft import part failed: {responseContent}");
+            throw new ManufacturabilityException(ManufacturabilityProblem.PartNotUnique, partName, matches.Count.ToString(), string.Join(", ", matches));
         }
+
+        return matches.SingleOrDefault();
     }
 
-    public async Task<string?> GetUriFromPartNameAsync(string partName, string subDirectory)
+    public async Task UpdatePartAsync(string partUri, UpdatePartArgs updatePartArgs, CancellationToken cancellationToken)
     {
-        //Example: http://localhost:56111/api/v1/Parts/GetPartUris?name=project-x
-        // Response = array with strings (uri's)
-        // [
-        // "box://Parts/API/mh-test/project-x#98a5641f-efa2-44b1-a51f-11dbbdb440d8"
-        //    ]
-
-        var requestUri = $"{GetApiBasePath()}/Parts/GetPartUris?name={partName.EscapeUriString()}";
-        _logger.LogDebug("GetPartUris. Uri: {RequestUri}", requestUri);
-
-        var response = await _httpClient.GetAsync(requestUri);
-
-        // Throws an error in not successful
-        if (!response.IsSuccessStatusCode)
-        {
-            var responseContentFailed = await response.Content.ReadAsStringAsync();
-            throw new ApplicationException($"BySoft getPartUris failed: {responseContentFailed}");
-        }
-
-        var responseContent = await response.Content.ReadFromJsonAsync<IEnumerable<string>>();
-        // There could be more than one part with the same name. But the sub directory is part
-        // we should take the urlEncoding into account, because special characters could be part
-        // of the URI, so we filter on the sub directory.
-
-        _logger.LogDebug("SubDirectory: {SubDirectory}", subDirectory);
-        _logger.LogDebug("GetPartUris response: {Response}", responseContent);
-
-        if (responseContent is null)
-        {
-            throw new ApplicationException("BySoft getPartUris failed: response content is null");
-        }
-
-        var decodedSubDirectory = subDirectory.UrlDecode() ?? string.Empty;
-        var uri = responseContent.FirstOrDefault(boxUri =>
-        {
-            // the box uri contains a directory with a / and the subdirectory is a \ defined by Path.Combine.
-            // So we need to decode both and compare
-            var uri = boxUri.UrlDecode();
-            _logger.LogDebug("boxUri Decoded: {Uri}", uri);
-            // Normalize directory separators in the URI as well
-            // because the decoded subdirectory is defined with a \
-            // the boxfile location uses /
-            var normalizedUri = uri.Replace('/', '\\');
-            return normalizedUri.Contains(decodedSubDirectory, StringComparison.OrdinalIgnoreCase);
-        });
-        return uri;
+        await SendAsync(HttpMethod.Post, "Update", $"uri={partUri.UrlEncode()}", JsonContent.Create(updatePartArgs, options: s_ignoreNullsJsonOptions), cancellationToken);
     }
 
-    public async Task UpdatePartAsync(string partUri, UpdatePartArgs args)
+    public async Task<SetTechnologyResponse?> SetBendingTechnologyAsync(string partUri, CancellationToken cancellationToken)
     {
-        // Example call
-        // http://localhost:56111/api/v1/Parts/Update?uri=box%3A%2F%2FParts%2FAPI%2Fmh-test%2Fproject-x%2398a5641f-efa2-44b1-a51f-11dbbdb440d8
-        // {
-        //     "materialName": "RVS304",
-        //     "bendingMachineName": "Xpert-Pro-150x3100-EH200-XPT-T12-HA5-Lams-AK",
-        //     "thickness": 1,
-        //     "cuttingMachineName": "BySoft-API-Server",
-        //     "priority": "1",
-        //     "rotationAllowance": 1/5/10/30/45/90/180
-        // }
-
-        // We need to put the parameters in the URL, because we can't combine json content and query parameters in the content
-        var url = $"{GetApiBasePath()}/Parts/Update?uri={partUri.UrlEncode()}";
-        _logger.LogDebug("UpdatePartAsync. {@Args}  Url: {Url}", args, url);
-        // Post the args as json content but null properties should not be included
-        var response = await _httpClient.PostAsJsonAsync(url, args, s_ignoreNullsJsonOptions);
-        // Throws an error in not successful
-        if (!response.IsSuccessStatusCode)
-        {
-            var responseContentFailed = await response.Content.ReadAsStringAsync();
-            throw new ApplicationException($"BySoft updatePart failed: {responseContentFailed}");
-        }
+        const string call = "SetBendingTechnology";
+        var body = await SendAsync(HttpMethod.Post, call, $"uri={partUri.UrlEncode()}&calculateDeduction=true&calculateBendingTime=false", null, cancellationToken);
+        return Read<SetTechnologyResponse>(call, body);
     }
 
-    public async Task<SetTechnologyResponse?> SetBendingTechnologyAsync(string partUri)
+    public async Task<SetTechnologyResponse?> SetCuttingTechnologyAsync(string partUri, CancellationToken cancellationToken)
     {
-        // Example call
-        // http://localhost:56111/api/v1/Parts/SetBendingTechnology?uri=box%3A%2F%2FParts%2FAPI%2Fmh-test%2FBeugel%25204%23eab4070f-7329-43b4-9a2a-f74219beb60f&calculateDeduction=true&calculateBendingTime=false
-        // Example responses:
-        // {
-        //     "status": "Warning",
-        //     "message": "Unable to create the bending sequence."
-        // }
-        //
-        // {
-        //     "status": "Ok",
-        //     "message": ""
-        // }
-
-        var requestUri =
-            $"{GetApiBasePath()}/Parts/SetBendingTechnology?uri={partUri.UrlEncode()}&calculateDeduction=true&calculateBendingTime=false";
-        _logger.LogDebug("SetBendingTechnology. Uri: {RequestUri}", requestUri);
-
-        var response = await _httpClient.PostAsync(requestUri, null);
-        // Throws an error in not successful
-        if (!response.IsSuccessStatusCode)
-        {
-            var responseContentFailed = await response.Content.ReadAsStringAsync();
-            throw new ApplicationException($"BySoft setBendingTechnology failed: {responseContentFailed}");
-        }
-        var responseContent = await response.Content.ReadFromJsonAsync<SetTechnologyResponse>();
-        _logger.LogDebug("SetBendingTechnology response: {@ResponseContent}", responseContent);
-        return responseContent ?? throw new ApplicationException($"BySoft setBendingTechnology failed: {responseContent}");
+        const string call = "SetCuttingTechnology";
+        var info = new CuttingTechnologyInfo { CalculateCuttingTime = true, NoCuttingTechnologyOnOuterContour = false };
+        var body = await SendAsync(HttpMethod.Post, call, $"uri={partUri.UrlEncode()}", JsonContent.Create(info), cancellationToken);
+        return Read<SetTechnologyResponse>(call, body);
     }
 
-    public async Task SetCuttingTechnologyAsync(string partUri)
+    public async Task<CheckPartResponse> CheckPartAsync(string partUri, CancellationToken cancellationToken)
     {
-        var requestUri = $"{GetApiBasePath()}/Parts/SetCuttingTechnology?uri={partUri.UrlEncode()}";
-        _logger.LogDebug("SetCuttingTechnology. Uri: {RequestUri}", requestUri);
-
-        var content = new CuttingTechnologyInfo
-        {
-            CalculateCuttingTime = true,
-            NoCuttingTechnologyOnOuterContour = false
-        };
-
-        var response = await _httpClient.PostAsJsonAsync(requestUri, content);
-
-        // Throws an error in not successful
-        // Throws an error in not successful
-        if (!response.IsSuccessStatusCode)
-        {
-            var responseContentFailed = await response.Content.ReadAsStringAsync();
-            throw new ApplicationException($"BySoft setCuttingTechnology failed: {responseContentFailed}");
-        }
+        return await GetAsync<CheckPartResponse>("CheckPart", $"uri={partUri.UrlEncode()}", cancellationToken);
     }
 
-    public async Task DeletePartAsync(string partUri)
+    public async Task DeletePartAsync(string partUri, CancellationToken cancellationToken)
     {
-        // Example call:
-        // http://localhost:56111/api/v1/Parts/Delete?uri=box%3A%2F%2FParts%2FAPI%2Fmh-test%2FBeugel%25204%23eab4070f-7329-43b4-9a2a-f74219beb60f
-
-        var requestUri = $"{GetApiBasePath()}/Parts/Delete?uri={partUri.UrlEncode()}";
-        _logger.LogDebug("Parts/Delete. Uri: {RequestUri}", requestUri);
-
-        var response = await _httpClient.PostAsync(requestUri, null);
-        // Throws an error in not successful
-        if (!response.IsSuccessStatusCode)
-        {
-            var responseContentFailed = await response.Content.ReadAsStringAsync();
-            throw new ApplicationException($"BySoft deletePart failed: {responseContentFailed}");
-        }
+        await SendAsync(HttpMethod.Post, "Delete", $"uri={partUri.UrlEncode()}", null, cancellationToken);
     }
 
-    public async Task<CheckPartResponse?> CheckPartAsync(string partUri)
+    private static string GetFolder(string boxUri)
     {
-        var requestUri = $"{GetApiBasePath()}/Parts/CheckPart?uri={partUri.UrlEncode()}";
-        _logger.LogDebug("Parts/CheckPart. Uri: {RequestUri}", requestUri);
+        var path = boxUri.Split('#')[0];
+        // Not UrlDecode: a + in a box uri is a literal plus
+        return Uri.UnescapeDataString(path[..path.LastIndexOf('/')]);
+    }
 
-        var response = await _httpClient.GetAsync(requestUri);
-        // Throws an error if not successful
-        // Throws an error in not successful
-        if (!response.IsSuccessStatusCode)
+    private async Task<T> GetAsync<T>(string call, string query, CancellationToken cancellationToken) where T : class
+    {
+        var body = await SendAsync(HttpMethod.Get, call, query, null, cancellationToken);
+        return Read<T>(call, body) ?? throw new ManufacturabilityException(ManufacturabilityProblem.BySoftCallFailed, call, "empty answer");
+    }
+
+    private async Task<string> SendAsync(HttpMethod method, string call, string query, HttpContent? content, CancellationToken cancellationToken)
+    {
+        // Example: http://localhost:56111/api/v1/Parts/Info?uri=box%3A%2F%2FParts%2FPMC%2F1234%2319f4dcd3-cf9e-4698-bc3f-9e34ec603910
+        using var request = new HttpRequestMessage(method, $"{_settings.BySoftApiServer}:{_settings.BySoftApiPort}/{_settings.BySoftApiRootPath}/Parts/{call}?{query}");
+        request.Content = content;
+        try
         {
-            var responseContentFailed = await response.Content.ReadAsStringAsync();
-            throw new ApplicationException($"BySoft checkPart failed: {responseContentFailed}");
+            using var response = await httpClient.SendAsync(request, cancellationToken);
+            var body = await response.Content.ReadAsStringAsync(cancellationToken);
+            return response.IsSuccessStatusCode
+                ? body
+                : throw CreateFailure(call, response.StatusCode, GetReason(body));
         }
-
-        var responseContent = await response.Content.ReadFromJsonAsync<CheckPartResponse>();
-        _logger.LogDebug("CheckPart response: {@ResponseContent}", responseContent);
-        return responseContent ?? throw new ApplicationException("BySoft checkPart failed: response content is null");
+        catch (HttpRequestException exception)
+        {
+            throw new ManufacturabilityException(ManufacturabilityProblem.BySoftNotReachable, exception);
+        }
+        catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new ManufacturabilityException(ManufacturabilityProblem.BySoftTimeout, exception, call);
+        }
     }
 
     /// <summary>
-    ///     Get the base path of the BySoft API
+    ///     A gateway in front of BySoft answers for it with 502, 503 or 504
     /// </summary>
-    /// <returns></returns>
-    /// <remarks>
-    ///     Example URI from the manual:
-    ///     http://localhost:56111/api/v1/Parts/Info?uri=box://Parts/PMC/1234#19f4dcd3-cf9e-4698-bc3f-9e34ec603910
-    ///     This function creates the part (following the example): http://localhost:56111/api/v1
-    /// </remarks>
-    private string GetApiBasePath()
+    private static ManufacturabilityException CreateFailure(string call, HttpStatusCode status, string reason)
     {
-        return $"{_bySoftIntegrationSettings.BySoftApiServer}:{_bySoftIntegrationSettings.BySoftApiPort}/{_bySoftIntegrationSettings.BySoftApiRootPath}";
+        var problem = status switch
+        {
+            HttpStatusCode.GatewayTimeout => ManufacturabilityProblem.BySoftTimeout,
+            HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable => ManufacturabilityProblem.BySoftNotReachable,
+            _ => ManufacturabilityProblem.BySoftCallFailed
+        };
+        return new ManufacturabilityException(problem, call, $"HTTP {(int)status} {reason}");
+    }
+
+    private static T? Read<T>(string call, string body) where T : class
+    {
+        try
+        {
+            return string.IsNullOrWhiteSpace(body) ? null : JsonSerializer.Deserialize<T>(body, JsonSerializerOptions.Web);
+        }
+        catch (JsonException exception)
+        {
+            throw new ManufacturabilityException(ManufacturabilityProblem.BySoftCallFailed, exception, call, "unreadable answer");
+        }
+    }
+
+    /// <summary>
+    ///     An error comes as plain text, as a json text or as a json object with the reason in one of its fields
+    /// </summary>
+    private static string GetReason(string body)
+    {
+        try
+        {
+            using var json = JsonDocument.Parse(body);
+            return json.RootElement.ValueKind switch
+            {
+                JsonValueKind.String => json.RootElement.GetString()!,
+                JsonValueKind.Object => new[] { "exceptionMessage", "detail", "message", "title" }
+                    .Select(name => json.RootElement.EnumerateObject().FirstOrDefault(x => x.Name.Equals(name, StringComparison.OrdinalIgnoreCase)).Value)
+                    .FirstOrDefault(x => x.ValueKind == JsonValueKind.String) is { ValueKind: JsonValueKind.String } reason ? reason.GetString()! : string.Empty,
+                _ => string.Empty
+            };
+        }
+        catch (JsonException)
+        {
+            return body;
+        }
     }
 }

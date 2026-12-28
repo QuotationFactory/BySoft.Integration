@@ -1,4 +1,5 @@
-﻿using System.Threading.Tasks;
+﻿using System.Threading;
+using System.Threading.Tasks;
 
 namespace QF.BySoft.Integration.Features.BySoftIntegration;
 
@@ -7,5 +8,5 @@ namespace QF.BySoft.Integration.Features.BySoftIntegration;
 /// </summary>
 public interface IBySoftIntegration
 {
-    Task HandleManufacturabilityCheckRequestAsync(string jsonFilePath);
+    Task HandleManufacturabilityCheckRequestAsync(string jsonFilePath, CancellationToken cancellationToken);
 }

@@ -1,4 +1,6 @@
 using System;
+using System.IO;
+using System.Linq;
 using System.Reflection;
 using MetalHeaven.Agent.Shared.External.Classes;
 using MetalHeaven.Agent.Shared.External.Interfaces;
@@ -7,38 +9,51 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 using Newtonsoft.Json;
 using QF.BySoft.Entities;
-using QF.BySoft.Entities.Repositories;
 using QF.BySoft.Integration.Extensions;
-using QF.BySoft.Integration.Features.BySoftIntegration;
-using QF.BySoft.LocalData;
 using QF.BySoft.LocalData.Helpers;
-using QF.BySoft.Manufacturability;
-using QF.BySoft.Manufacturability.Interfaces;
 using Serilog;
 
 namespace QF.BySoft.Integration;
 
 public static class Program
 {
-    public static void Main(string[] args)
+    /// <summary>
+    ///     Checks the settings and stops
+    /// </summary>
+    public const string CheckSettings = "--check-settings";
+
+    public static int Main(string[] args)
     {
         Log.Logger = new LoggerConfiguration()
             .Enrich.FromLogContext()
             .MinimumLevel.Debug()
             .WriteTo.Console()
-            .WriteTo.File($"{GetBasePath()}\\logs\\log.txt", rollingInterval: RollingInterval.Day)
+            .WriteTo.File(Path.Combine(ApplicationInfo.GetApplicationBasePath(), "logs", "log.txt"), rollingInterval: RollingInterval.Day)
             .CreateLogger();
 
         try
         {
-            var version = Assembly.GetEntryAssembly()?.GetName().Version;
+            var version = Assembly.GetEntryAssembly()?.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
             Log.Information("Starting host. Version: {Version}", version);
 
-            CreateHostBuilder(args).Build().Run();
+            using var host = CreateHostBuilder(args).Build();
+            // Reading the settings checks them, before any folder is touched
+            var settings = host.Services.GetRequiredService<IOptions<BySoftIntegrationSettings>>().Value;
+            Log.Information("BySoft settings: {BySoftSettings}", JsonConvert.SerializeObject(settings));
+
+            if (args.Contains(CheckSettings))
+            {
+                Log.Information("The settings are valid");
+                return 0;
+            }
+
+            host.Run();
+            return 0;
         }
         catch (Exception ex)
         {
             Log.Fatal(ex, "Host terminated unexpectedly");
+            return 1;
         }
         finally
         {
@@ -51,40 +66,14 @@ public static class Program
         return Host.CreateDefaultBuilder(args)
             .UseSerilog()
             .UseWindowsService()
-            .UseContentRoot(GetBasePath())
+            .UseContentRoot(ApplicationInfo.GetApplicationBasePath())
             .ConfigureServices((hostContext, services) =>
             {
-                // register agent message serialization helper
-                services.AddTransient<IAgentMessageSerializationHelper, ExternalAgentMessageSerializationHelper>();
-
-                services.AddTransient<IResourceMappingRepository, ResourceMappingRepository>();
-                services.AddTransient<IMaterialMappingRepository, MaterialMappingRepository>();
-                services.AddTransient<IWorkingStepResourceMappingRepository, WorkingStepResourceMappingRepository>();
-                services.AddTransient<IFeaturesMappingRepository, FeaturesMappingRepository>();
-                services.AddTransient<IBySoftManufacturabilityCheck, BySoftManufacturabilityCheck>();
-                services.AddHttpClient<IBySoftIntegration, BySoftIntegration>();
-                services.AddHttpClient<IBySoftApi, BySoftApi>();
-
-                // register integration settings
                 services.AddOptions<BySoftIntegrationSettings>().Bind(hostContext.Configuration.GetSection("BySoftIntegrationSettings"))
                     .ValidateDataAnnotations();
-
-                // Log settings, so that in case of debugging at the client, we know what settings were used
-                services.LogSettings();
-
+                services.AddTransient<IAgentMessageSerializationHelper, ExternalAgentMessageSerializationHelper>();
+                services.AddManufacturabilityCheck();
                 services.AddFileWatchFeature();
             });
-    }
-
-    private static void LogSettings(this IServiceCollection services)
-    {
-        var serviceProvider = services.BuildServiceProvider();
-        var bySoftSettings = serviceProvider.GetService<IOptions<BySoftIntegrationSettings>>()?.Value;
-        Log.Information("BySoft settings: {BySoftSettings}", JsonConvert.SerializeObject(bySoftSettings));
-    }
-
-    private static string GetBasePath()
-    {
-        return ApplicationInfo.GetApplicationBasePath();
     }
 }
